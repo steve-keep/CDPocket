@@ -116,6 +116,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        appViewModel.setAppInForeground(true)
+        DeviceStateManager.onAppForegrounded(appViewModel.isRipping.value)
+    }
+
+    override fun onStop() {
+        DeviceStateManager.onAppBackgrounded(appViewModel.isRipping.value)
+        appViewModel.setAppInForeground(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         appViewModel.refreshActiveOutputPlayback()
@@ -199,10 +211,10 @@ class MainActivity : ComponentActivity() {
 
             val navController = rememberNavController()
 
-            val isControllerReady by appViewModel.isControllerReady.collectAsState()
-            val currentTrackTitle by appViewModel.currentTrackTitle.collectAsState()
-            val currentTrackArtist by appViewModel.currentTrackArtist.collectAsState()
-            val currentAlbumArtUri by appViewModel.currentAlbumArtUri.collectAsState()
+            val isControllerReady by appViewModel.isControllerReady.collectAsStateWithLifecycle()
+            val currentTrackTitle by appViewModel.currentTrackTitle.collectAsStateWithLifecycle()
+            val currentTrackArtist by appViewModel.currentTrackArtist.collectAsStateWithLifecycle()
+            val currentAlbumArtUri by appViewModel.currentAlbumArtUri.collectAsStateWithLifecycle()
 
             var dominantColor by remember { mutableStateOf(Color(0xFF141414)) }
             val contextForColor = androidx.compose.ui.platform.LocalContext.current
@@ -227,23 +239,23 @@ class MainActivity : ComponentActivity() {
                 snackbarHostState = snackbarHostState
             )
 
-            val driveStatus by appViewModel.driveStatus.collectAsState()
+            val driveStatus by appViewModel.driveStatus.collectAsStateWithLifecycle()
             val unknownOffsetDrive by appViewModel.unknownOffsetDrive.collectAsStateWithLifecycle()
             val showUnknownOffsetDialog by appViewModel.showUnknownOffsetDialog.collectAsStateWithLifecycle()
             val isRipping by appViewModel.isRipping.collectAsStateWithLifecycle()
             val currentBackStackEntry by navController.currentBackStackEntryAsState()
             val currentRoute = currentBackStackEntry?.destination?.route
 
-            val activeDevice by appViewModel.activeDevice.collectAsState()
-            val availableDevices by appViewModel.availableDevices.collectAsState()
-            val connectingDeviceId by appViewModel.connectingDeviceId.collectAsState()
-            val usbDacState by appViewModel.usbDacState.collectAsState()
-            val isDiscoveringWifi by appViewModel.isDiscoveringWifi.collectAsState()
-            val isWiredHeadsetConnected by appViewModel.isWiredHeadsetConnected.collectAsState()
-            val speakerPreferences by appViewModel.speakerPreferences.collectAsState()
-            val outputVolume by appViewModel.outputVolume.collectAsState()
-            val outputSheetError by appViewModel.outputSheetError.collectAsState()
-            val showOutputSheet by appViewModel.showOutputSheet.collectAsState()
+            val activeDevice by appViewModel.activeDevice.collectAsStateWithLifecycle()
+            val availableDevices by appViewModel.availableDevices.collectAsStateWithLifecycle()
+            val connectingDeviceId by appViewModel.connectingDeviceId.collectAsStateWithLifecycle()
+            val usbDacState by appViewModel.usbDacState.collectAsStateWithLifecycle()
+            val isDiscoveringWifi by appViewModel.isDiscoveringWifi.collectAsStateWithLifecycle()
+            val isWiredHeadsetConnected by appViewModel.isWiredHeadsetConnected.collectAsStateWithLifecycle()
+            val speakerPreferences by appViewModel.speakerPreferences.collectAsStateWithLifecycle()
+            val outputVolume by appViewModel.outputVolume.collectAsStateWithLifecycle()
+            val outputSheetError by appViewModel.outputSheetError.collectAsStateWithLifecycle()
+            val showOutputSheet by appViewModel.showOutputSheet.collectAsStateWithLifecycle()
             val isExternalOutput = activeDevice !is OutputDevice.ThisPhone
             val activeOutputDisplayName = speakerPreferences[activeDevice.id]?.customName ?: activeDevice.displayName
 

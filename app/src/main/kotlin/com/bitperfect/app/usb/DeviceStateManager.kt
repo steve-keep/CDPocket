@@ -75,6 +75,14 @@ object DeviceStateManager {
         usbDriveDetector?.resumePolling()
     }
 
+    fun onAppForegrounded(isRipping: Boolean = RipRepository.getInstance().isRipping.value) {
+        usbDriveDetector?.setAppInBackground(inBackground = false, isRipping = isRipping)
+    }
+
+    fun onAppBackgrounded(isRipping: Boolean = RipRepository.getInstance().isRipping.value) {
+        usbDriveDetector?.setAppInBackground(inBackground = true, isRipping = isRipping)
+    }
+
     fun setVirtualDriveEnabled(enabled: Boolean) {
         val current = _virtualDriveState.value
         _virtualDriveState.value = current.copy(enabled = enabled)

@@ -404,4 +404,89 @@ class OutputRepositoryTest {
             kotlinx.coroutines.Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun `setAppInForeground stops discovery and propagates to active WiimOutputController`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        kotlinx.coroutines.Dispatchers.setMain(dispatcher)
+        try {
+            val context = ApplicationProvider.getApplicationContext<BitPerfectApplication>()
+            val wifiSpeaker = com.bitperfect.core.output.OutputDevice.Upnp(
+                udn = "wiim-bg",
+                friendlyName = "Studio WiiM",
+                ipAddress = "192.168.1.88"
+            )
+            val transport = object : WiimOutputController.RemoteHttpTransport {
+                override fun get(url: String, connectTimeoutMs: Int, readTimeoutMs: Int) = 200 to "{}"
+                override fun postSoap(url: String, soapAction: String, envelope: String) = 200 to "<ok/>"
+            }
+            val mockUpnpManager = mock(UpnpManager::class.java).apply {
+                `when`(devices).thenReturn(MutableStateFlow(emptyList()))
+                `when`(isDiscovering).thenReturn(MutableStateFlow(false))
+            }
+            val foregroundStates = mutableListOf<Boolean>()
+            lateinit var testController: WiimOutputController
+
+            val repo = OutputRepository(
+                context = context,
+                playerRepository = mockPlayerRepository,
+                scope = backgroundScope,
+                upnpManager = mockUpnpManager,
+                wiimControllerFactory = { dev, delayProvider, onLost ->
+                    object : WiimOutputController(context, dev, delayProvider, onLost, transport) {
+                        override fun setAppInForeground(inForeground: Boolean) {
+                            foregroundStates.add(inForeground)
+                            super.setAppInForeground(inForeground)
+                        }
+                    }.also { testController = it }
+                }
+            )
+
+            repo.startLiveDiscovery()
+            verify(mockUpnpManager).startLiveDiscovery()
+
+            val track = TrackInfo(1L, "Song", "Artist", "Album", 100_000L, 1, null, null, -1L)
+            org.junit.Assert.assertTrue(repo.switchToAndAwait(wifiSpeaker, listOf(track), 0))
+            assertEquals(listOf(true), foregroundStates)
+
+            repo.setAppInForeground(false)
+            verify(mockUpnpManager).stopLiveDiscovery()
+            assertEquals(listOf(true, false), foregroundStates)
+
+            repo.setAppInForeground(true)
+            assertEquals(listOf(true, false, true), foregroundStates)
+
+            testController.release()
+            repo.release()
+        } finally {
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `shouldHandleSettingsChangeUri ignores non-volume system settings and preserves volume URIs`() = runTest {
+        val outputRepository = createOutputRepository(backgroundScope)
+
+        org.junit.Assert.assertFalse(
+            outputRepository.shouldHandleSettingsChangeUri(
+                android.provider.Settings.System.getUriFor(android.provider.Settings.System.SCREEN_BRIGHTNESS)
+            )
+        )
+        org.junit.Assert.assertFalse(
+            outputRepository.shouldHandleSettingsChangeUri(
+                android.provider.Settings.System.getUriFor(android.provider.Settings.System.SCREEN_OFF_TIMEOUT)
+            )
+        )
+        org.junit.Assert.assertTrue(
+            outputRepository.shouldHandleSettingsChangeUri(
+                android.net.Uri.withAppendedPath(android.provider.Settings.System.CONTENT_URI, "volume_music_speaker")
+            )
+        )
+        org.junit.Assert.assertTrue(
+            outputRepository.shouldHandleSettingsChangeUri(android.provider.Settings.System.CONTENT_URI)
+        )
+        org.junit.Assert.assertTrue(outputRepository.shouldHandleSettingsChangeUri(null))
+
+        outputRepository.release()
+    }
 }

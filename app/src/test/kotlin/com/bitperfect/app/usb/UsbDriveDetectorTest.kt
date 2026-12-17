@@ -1338,4 +1338,69 @@ class UsbDriveDetectorTest {
         assertTrue(detector.lastTocDiagnostics!!.contains("LBA-1Stage-CB10"))
         detector.destroy()
     }
+
+    @Test
+    fun `setAppInBackground stops polling when idle and resumes on foreground`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val fakeTransport = FakeUsbTransport(inquiryResponse = ByteArray(36).apply { this[0] = 0x05 })
+        val detector = UsbDriveDetector(context) { _ -> fakeTransport }
+
+        val transportField = UsbDriveDetector::class.java.getDeclaredField("transport")
+        transportField.isAccessible = true
+        transportField.set(detector, fakeTransport)
+
+        val info = DriveInfo("TEST", "DRIVE", null, true)
+        val statusField = UsbDriveDetector::class.java.getDeclaredField("_driveStatus")
+        statusField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (statusField.get(detector) as kotlinx.coroutines.flow.MutableStateFlow<DriveStatus>).value =
+            DriveStatus.Empty(info)
+
+        val startPollingMethod = UsbDriveDetector::class.java.getDeclaredMethod("startPollingLoop", DriveInfo::class.java)
+        startPollingMethod.isAccessible = true
+        startPollingMethod.invoke(detector, info)
+        assertTrue("Expected polling to be active after startPollingLoop", detector.isPollingActiveForTest())
+
+        // Backgrounding while not ripping must stop polling
+        detector.setAppInBackground(inBackground = true, isRipping = false)
+        assertEquals(false, detector.isPollingActiveForTest())
+
+        // resumePolling while still in background must not restart polling
+        detector.resumePolling()
+        assertEquals(false, detector.isPollingActiveForTest())
+
+        // Returning to foreground restores polling when transport and drive info exist
+        detector.setAppInBackground(inBackground = false, isRipping = false)
+        assertTrue("Expected polling to resume on foreground", detector.isPollingActiveForTest())
+
+        detector.destroy()
+    }
+
+    @Test
+    fun `setAppInBackground preserves polling while ripping`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val fakeTransport = FakeUsbTransport(inquiryResponse = ByteArray(36).apply { this[0] = 0x05 })
+        val detector = UsbDriveDetector(context) { _ -> fakeTransport }
+
+        val transportField = UsbDriveDetector::class.java.getDeclaredField("transport")
+        transportField.isAccessible = true
+        transportField.set(detector, fakeTransport)
+
+        val info = DriveInfo("TEST", "DRIVE", null, true)
+        val statusField = UsbDriveDetector::class.java.getDeclaredField("_driveStatus")
+        statusField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (statusField.get(detector) as kotlinx.coroutines.flow.MutableStateFlow<DriveStatus>).value =
+            DriveStatus.DiscReady(info)
+
+        val startPollingMethod = UsbDriveDetector::class.java.getDeclaredMethod("startPollingLoop", DriveInfo::class.java)
+        startPollingMethod.isAccessible = true
+        startPollingMethod.invoke(detector, info)
+        assertTrue(detector.isPollingActiveForTest())
+
+        detector.setAppInBackground(inBackground = true, isRipping = true)
+        assertTrue("Expected active polling not to be interrupted mid-rip", detector.isPollingActiveForTest())
+
+        detector.destroy()
+    }
 }

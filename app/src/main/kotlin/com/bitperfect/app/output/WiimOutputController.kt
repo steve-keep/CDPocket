@@ -106,8 +106,15 @@ open class WiimOutputController(
     companion object {
         private const val TAG = "WiimOutputController"
         private const val POLL_INTERVAL_MS = 1000L
+        private const val PLAYING_BACKGROUND_POLL_INTERVAL_MS = 5000L
+        private const val PAUSED_FOREGROUND_POLL_INTERVAL_MS = 3000L
+        private const val PAUSED_BACKGROUND_POLL_INTERVAL_MS = 15_000L
+        private const val BACKGROUND_NEAR_END_WINDOW_MS = 15_000L
+        private const val BACKGROUND_REARM_BUFFER_MS = 10_000L
         private const val MAX_CONSECUTIVE_POLL_FAILURES = 6
         private const val TRACK_URI_PROBE_INTERVAL_MS = 4000L
+        private const val TRACK_URI_PROBE_BACKGROUND_INTERVAL_MS = 12_000L
+        private const val PLAYBACK_WAKELOCK_TIMEOUT_MS = 15L * 60L * 1000L
         private const val CURPOS_MICROSECONDS_THRESHOLD_MS = 10L * 3600L * 1000L
 
         internal const val LINKPLAY_LOOP_MODE_LOOP_ALL = 0
@@ -246,6 +253,9 @@ open class WiimOutputController(
 
     @Volatile
     private var pendingSeekPositionMs: Long? = null
+
+    @Volatile
+    private var appInForeground: Boolean = true
 
     internal var clockMs: () -> Long = { System.currentTimeMillis() }
 
@@ -706,6 +716,7 @@ open class WiimOutputController(
         pauseGuardUntilMs = 0L
         _isPlaying.value = true
         acquirePlaybackLocks()
+        triggerImmediatePoll()
         val pendingTarget = pendingSeekPositionMs
         withContext(Dispatchers.IO) {
             val upnpOk = sendSoapAction(
@@ -724,7 +735,7 @@ open class WiimOutputController(
     }
 
     override suspend fun pause() {
-        pauseGuardUntilMs = clockMs() + 1500L
+        pauseGuardUntilMs = clockMs() + 2500L
         _isPlaying.value = false
         releasePlaybackLocks()
         withContext(Dispatchers.IO) {
@@ -745,8 +756,9 @@ open class WiimOutputController(
             pauseGuardUntilMs = 0L
             _isPlaying.value = true
             acquirePlaybackLocks()
+            triggerImmediatePoll()
         } else {
-            pauseGuardUntilMs = clockMs() + 1500L
+            pauseGuardUntilMs = clockMs() + 2500L
             _isPlaying.value = false
             releasePlaybackLocks()
         }
@@ -949,7 +961,7 @@ open class WiimOutputController(
                     }
                 }
                 if (wakeLock?.isHeld == false) {
-                    wakeLock?.acquire()
+                    wakeLock?.acquire(PLAYBACK_WAKELOCK_TIMEOUT_MS)
                 }
             } catch (_: Throwable) {
             }
@@ -999,6 +1011,43 @@ open class WiimOutputController(
         wifiLock?.isHeld == true
     }
 
+    open fun setAppInForeground(inForeground: Boolean) {
+        val changed = this.appInForeground != inForeground
+        this.appInForeground = inForeground
+        if (inForeground && changed) {
+            triggerImmediatePoll()
+        }
+    }
+
+    internal fun computePollIntervalMs(): Long {
+        if (!_isPlaying.value) {
+            return if (appInForeground) {
+                PAUSED_FOREGROUND_POLL_INTERVAL_MS
+            } else {
+                PAUSED_BACKGROUND_POLL_INTERVAL_MS
+            }
+        }
+        if (appInForeground) {
+            return POLL_INTERVAL_MS
+        }
+        if (!observedRemotePlayingForCurrentTrack || pendingSeekPositionMs != null) {
+            return POLL_INTERVAL_MS
+        }
+        val currentTrack = _tracks.value.getOrNull(_currentTrackIndex.value)
+        val durationMs = currentTrack?.durationMs ?: 0L
+        if (durationMs <= 0L) {
+            return POLL_INTERVAL_MS
+        }
+        val remainingMs = (durationMs - _positionMs.value).coerceAtLeast(0L)
+        if (remainingMs <= BACKGROUND_NEAR_END_WINDOW_MS) {
+            return POLL_INTERVAL_MS
+        }
+        return minOf(
+            PLAYING_BACKGROUND_POLL_INTERVAL_MS,
+            (remainingMs - BACKGROUND_REARM_BUFFER_MS).coerceAtLeast(POLL_INTERVAL_MS)
+        )
+    }
+
     open fun triggerImmediatePoll() {
         if (released) return
         immediatePollTrigger.trySend(Unit)
@@ -1028,7 +1077,7 @@ open class WiimOutputController(
                         break
                     }
                 }
-                withTimeoutOrNull(POLL_INTERVAL_MS) {
+                withTimeoutOrNull(computePollIntervalMs()) {
                     immediatePollTrigger.receive()
                 }
             }
@@ -1231,9 +1280,14 @@ open class WiimOutputController(
             prevObservedPos >= (curTrack.durationMs - 8_000L).coerceAtLeast(10_000L) &&
             (now - lastTrackUriProbeMs) >= 1_500L
 
+        val uriProbeIntervalMs = if (appInForeground) {
+            TRACK_URI_PROBE_INTERVAL_MS
+        } else {
+            TRACK_URI_PROBE_BACKGROUND_INTERVAL_MS
+        }
         val periodicProbeDue = queuedIdx != null &&
-            (now - lastTrackUriProbeMs) >= TRACK_URI_PROBE_INTERVAL_MS &&
-            (now - lastTrackTransitionTimeMs) >= TRACK_URI_PROBE_INTERVAL_MS
+            (now - lastTrackUriProbeMs) >= uriProbeIntervalMs &&
+            (now - lastTrackTransitionTimeMs) >= uriProbeIntervalMs
 
         val posXml = when {
             posXmlFromUpnp != null -> posXmlFromUpnp

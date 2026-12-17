@@ -132,6 +132,10 @@ open class AppViewModel(
     private var selectArtistJob: Job? = null
     private var prefetchArtistsJob: Job? = null
     private var exportMetadataJob: Job? = null
+    @Volatile
+    private var appInForeground: Boolean = true
+    @Volatile
+    internal var pendingLibraryRefreshOnForeground: Boolean = false
     private val _libraryExportState = MutableStateFlow<com.bitperfect.app.library.LibraryMetadataExportState>(
         com.bitperfect.app.library.LibraryMetadataExportState.Idle
     )
@@ -258,6 +262,28 @@ open class AppViewModel(
 
     fun refreshActiveOutputPlayback() {
         outputRepository.refreshActiveRemotePlayback()
+    }
+
+    open fun setAppInForeground(inForeground: Boolean) {
+        if (appInForeground == inForeground) return
+        appInForeground = inForeground
+        outputRepository.setAppInForeground(inForeground)
+        if (!inForeground) {
+            prefetchArtistsJob?.cancel()
+        } else {
+            if (_showOutputSheet.value) {
+                outputRepository.startLiveDiscovery()
+            }
+            if (pendingLibraryRefreshOnForeground) {
+                pendingLibraryRefreshOnForeground = false
+                loadLibraryLists(allowMetadataPrefetch = false)
+            }
+            currentTrack.value?.let { track ->
+                viewModelScope.launch(ioDispatcher) {
+                    updateTrackFormatInfo(track)
+                }
+            }
+        }
     }
 
     open fun buildPlaybackDiagnosticReport(): String {
@@ -484,50 +510,74 @@ open class AppViewModel(
                     _rawTrackFormatInfo.value = null
                     return@collectLatest
                 }
-
-                try {
-                    val file = File(track.dataPath)
-                    if (file.exists()) {
-                        val audioFile = AudioFileIO.read(file)
-                        val header = audioFile.audioHeader
-
-                        val bitRateStr = header.bitRate
-                        val bitsPerSample = header.bitsPerSample
-                        val sampleRateAsNumber = header.sampleRateAsNumber
-
-                        val sampleRateFormatted = if (sampleRateAsNumber > 0) {
-                            val formatted = sampleRateAsNumber / 1000.0
-                            if (formatted == formatted.toLong().toDouble()) {
-                                "${formatted.toLong()} kHz"
-                            } else {
-                                "${formatted} kHz"
-                            }
-                        } else {
-                            ""
-                        }
-
-                        val bitRateFormatted = if (!bitRateStr.isNullOrEmpty()) "$bitRateStr kbps" else ""
-                        val bitDepthFormatted = if (bitsPerSample > 0) "$bitsPerSample-bit" else ""
-
-                        val formatParts = mutableListOf<String>()
-                        if (bitRateFormatted.isNotEmpty()) formatParts.add(bitRateFormatted)
-
-                        val depthAndRate = listOf(bitDepthFormatted, sampleRateFormatted).filter { it.isNotEmpty() }.joinToString("/")
-                        if (depthAndRate.isNotEmpty()) formatParts.add(depthAndRate)
-
-                        if (formatParts.isNotEmpty()) {
-                            _rawTrackFormatInfo.value = formatParts.joinToString(" | ")
-                        } else {
-                            _rawTrackFormatInfo.value = "Unknown Format"
-                        }
-                    } else {
-                        _rawTrackFormatInfo.value = null
-                    }
-                } catch (e: Exception) {
-                    com.bitperfect.core.utils.AppLogger.e("AppViewModel", "Failed to read audio format: ${e.message}")
-                    _rawTrackFormatInfo.value = "Unknown Format"
+                if (!appInForeground) {
+                    return@collectLatest
                 }
+                updateTrackFormatInfo(track)
             }
+        }
+    }
+
+    private fun updateTrackFormatInfo(track: TrackInfo) {
+        val dataPath = track.dataPath
+        if (dataPath == null) {
+            _rawTrackFormatInfo.value = null
+            return
+        }
+        try {
+            val file = File(dataPath)
+            if (!file.exists()) {
+                _rawTrackFormatInfo.value = null
+                return
+            }
+
+            @Suppress("UNNECESSARY_SAFE_CALL")
+            val lightweight = libraryRepository.readFlacFileMetadata(dataPath)
+            val bitRateStr: String?
+            val bitsPerSample: Int
+            val sampleRateAsNumber: Int
+            if (lightweight != null &&
+                (lightweight.bitrateKbps != null || lightweight.bitsPerSample != null || lightweight.sampleRateHz != null)
+            ) {
+                bitRateStr = lightweight.bitrateKbps
+                bitsPerSample = lightweight.bitsPerSample ?: 0
+                sampleRateAsNumber = lightweight.sampleRateHz ?: 0
+            } else {
+                val audioFile = AudioFileIO.read(file)
+                val header = audioFile.audioHeader
+                bitRateStr = header.bitRate
+                bitsPerSample = header.bitsPerSample
+                sampleRateAsNumber = header.sampleRateAsNumber
+            }
+
+            val sampleRateFormatted = if (sampleRateAsNumber > 0) {
+                val formatted = sampleRateAsNumber / 1000.0
+                if (formatted == formatted.toLong().toDouble()) {
+                    "${formatted.toLong()} kHz"
+                } else {
+                    "$formatted kHz"
+                }
+            } else {
+                ""
+            }
+
+            val bitRateFormatted = if (!bitRateStr.isNullOrEmpty()) "$bitRateStr kbps" else ""
+            val bitDepthFormatted = if (bitsPerSample > 0) "$bitsPerSample-bit" else ""
+
+            val formatParts = mutableListOf<String>()
+            if (bitRateFormatted.isNotEmpty()) formatParts.add(bitRateFormatted)
+
+            val depthAndRate = listOf(bitDepthFormatted, sampleRateFormatted).filter { it.isNotEmpty() }.joinToString("/")
+            if (depthAndRate.isNotEmpty()) formatParts.add(depthAndRate)
+
+            _rawTrackFormatInfo.value = if (formatParts.isNotEmpty()) {
+                formatParts.joinToString(" | ")
+            } else {
+                "Unknown Format"
+            }
+        } catch (e: Exception) {
+            com.bitperfect.core.utils.AppLogger.e("AppViewModel", "Failed to read audio format: ${e.message}")
+            _rawTrackFormatInfo.value = "Unknown Format"
         }
     }
 
@@ -635,7 +685,11 @@ open class AppViewModel(
 
         viewModelScope.launch {
             playerRepository.onRecentlyPlayedUpdated.collect {
-                loadLibraryLists()
+                if (appInForeground) {
+                    loadLibraryLists(allowMetadataPrefetch = false)
+                } else {
+                    pendingLibraryRefreshOnForeground = true
+                }
             }
         }
 
@@ -907,7 +961,7 @@ open class AppViewModel(
         }
     }
 
-    fun loadLibraryLists() {
+    fun loadLibraryLists(allowMetadataPrefetch: Boolean = false) {
         val uriString = settingsManager.outputFolderUri
         if (uriString.isNullOrBlank() && enablePreviewSampleLibrary) {
             return
@@ -971,7 +1025,9 @@ open class AppViewModel(
 
             cacheManager.saveCachedLists(recentlyPlayedItems, rediscoverAlbumsForState, latest)
 
-            prefetchArtistsInBackground(loadedArtists, uriString)
+            if (allowMetadataPrefetch && appInForeground) {
+                prefetchArtistsInBackground(loadedArtists, uriString)
+            }
         }
     }
 
@@ -1054,7 +1110,7 @@ open class AppViewModel(
 
             _totalTracks.value = libraryRepository.getTotalTracks(uriString)
 
-            loadLibraryLists()
+            loadLibraryLists(allowMetadataPrefetch = true)
 
             // Rehydrate the track list if an album was selected but data was lost
             // (e.g. after returning from background or process recreation).

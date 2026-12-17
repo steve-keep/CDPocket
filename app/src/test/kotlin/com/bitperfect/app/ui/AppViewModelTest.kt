@@ -1110,4 +1110,52 @@ class AppViewModelTest {
             advanceUntilIdle()
         }
     }
+
+    @Test
+    fun `setAppInForeground defers recently-played refreshes in background and syncs discovery`() = runTest(testScheduler) {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val mockOutputRepo = fakeOutputRepository(application, mockRepository)
+        val recentlyPlayedFlow = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+        org.mockito.Mockito.`when`(mockRepository.onRecentlyPlayedUpdated).thenReturn(recentlyPlayedFlow)
+
+        val mockLibraryRepo = org.mockito.Mockito.mock(com.bitperfect.app.library.LibraryRepository::class.java)
+        org.mockito.Mockito.`when`(mockLibraryRepo.onLibraryUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLibrary(org.mockito.Mockito.any())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getTotalTracks(org.mockito.Mockito.any())).thenReturn(0)
+        org.mockito.Mockito.`when`(mockLibraryRepo.getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLatestRippedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+
+        val vm = AppViewModel(application, mockRepository, mockOutputRepo, mockLibraryRepo, testDispatcher, lookupMusicBrainz = { null })
+        try {
+            advanceUntilIdle()
+            org.mockito.Mockito.clearInvocations(mockLibraryRepo)
+
+            // Foreground track transition refreshes library lists without re-running metadata prefetch
+            recentlyPlayedFlow.emit(Unit)
+            advanceUntilIdle()
+            verify(mockLibraryRepo, org.mockito.Mockito.times(1)).getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())
+            org.mockito.Mockito.clearInvocations(mockLibraryRepo)
+
+            // Background transitions defer library scans until foreground return
+            vm.openOutputDeviceSheet()
+            vm.setAppInForeground(false)
+            io.mockk.verify { mockOutputRepo.setAppInForeground(false) }
+
+            recentlyPlayedFlow.emit(Unit)
+            advanceUntilIdle()
+            assertTrue(vm.pendingLibraryRefreshOnForeground)
+            verify(mockLibraryRepo, org.mockito.Mockito.never()).getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())
+
+            // Returning to foreground flushes deferred refresh and restarts discovery while output sheet is open
+            vm.setAppInForeground(true)
+            advanceUntilIdle()
+            io.mockk.verify { mockOutputRepo.setAppInForeground(true) }
+            io.mockk.verify(atLeast = 2) { mockOutputRepo.startLiveDiscovery() }
+            verify(mockLibraryRepo, org.mockito.Mockito.times(1)).getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())
+            assertEquals(false, vm.pendingLibraryRefreshOnForeground)
+        } finally {
+            vm.viewModelScope.cancel()
+            advanceUntilIdle()
+        }
+    }
 }

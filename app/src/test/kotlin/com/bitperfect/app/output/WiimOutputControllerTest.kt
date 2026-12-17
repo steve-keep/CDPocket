@@ -605,4 +605,86 @@ class WiimOutputControllerTest {
         assertFalse(controller.isWakeLockHeldForTest())
         assertFalse(controller.isWifiLockHeldForTest())
     }
+
+    @Test
+    fun `computePollIntervalMs throttles background polling and tightens near track end`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val tracks = listOf(
+            TrackInfo(1L, "Long Track", "Artist", "Album", 120_000L, 1, null, null, 10L)
+        )
+        var statusJson = """{"status":"play","curpos":"10000","vol":"50"}"""
+        val transport = RecordingTransport(
+            getHandler = { url ->
+                if (url.contains("getPlayerStatusEx")) 200 to statusJson else 200 to "OK"
+            }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        ).apply {
+            enableAutoPollingForTest = false
+        }
+
+        // Idle / paused in foreground -> 3000ms; in background -> 15000ms
+        assertEquals(3000L, controller.computePollIntervalMs())
+        controller.setAppInForeground(false)
+        assertEquals(15000L, controller.computePollIntervalMs())
+
+        // Start playback in foreground -> 1000ms
+        controller.setAppInForeground(true)
+        assertTrue(controller.takeOver(tracks, startIndex = 0, startPositionMs = 0L, playWhenReady = true))
+        assertEquals(1000L, controller.computePollIntervalMs())
+
+        // Observe remote playing at 10s of 120s track -> background relaxes to 5000ms
+        assertTrue(controller.pollOnce())
+        controller.setAppInForeground(false)
+        assertEquals(5000L, controller.computePollIntervalMs())
+
+        // Inside final 15s of track (110s of 120s) -> tightens back to 1000ms for gapless handoff
+        statusJson = """{"status":"play","curpos":"110000","vol":"50"}"""
+        assertTrue(controller.pollOnce())
+        assertEquals(1000L, controller.computePollIntervalMs())
+
+        // Paused in background -> 15000ms
+        controller.pause()
+        assertEquals(15000L, controller.computePollIntervalMs())
+
+        controller.release()
+    }
+
+    @Test
+    fun `setAppInForeground triggers immediate poll when returning from background`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val transport = RecordingTransport()
+        var immediateCalls = 0
+        val controller = object : WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        ) {
+            override fun triggerImmediatePoll() {
+                immediateCalls++
+                super.triggerImmediatePoll()
+            }
+        }.apply {
+            enableAutoPollingForTest = false
+        }
+
+        controller.setAppInForeground(false)
+        assertEquals(0, immediateCalls)
+
+        // Repeated false is a no-op
+        controller.setAppInForeground(false)
+        assertEquals(0, immediateCalls)
+
+        // Returning to foreground triggers immediate poll once
+        controller.setAppInForeground(true)
+        assertEquals(1, immediateCalls)
+
+        controller.setAppInForeground(true)
+        assertEquals(1, immediateCalls)
+
+        controller.release()
+    }
 }

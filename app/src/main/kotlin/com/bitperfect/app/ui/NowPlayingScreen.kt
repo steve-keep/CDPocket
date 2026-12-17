@@ -47,7 +47,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,7 +95,10 @@ import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.remember
 
@@ -110,22 +112,22 @@ fun NowPlayingScreen(
     onCollapse: () -> Unit = {},
     primaryColor: Color = MaterialTheme.colorScheme.primary
 ) {
-    val isPlaying by viewModel.isPlaying.collectAsState()
-    val positionMs by viewModel.positionMs.collectAsState()
-    val lrcLines by viewModel.lrcLines.collectAsState()
-    val upNextQueue by viewModel.upNextQueue.collectAsState()
-    val currentQueueIndex by viewModel.currentQueueIndex.collectAsState()
-    val currentTrackTitle by viewModel.currentTrackTitle.collectAsState()
-    val currentTrackArtist by viewModel.currentTrackArtist.collectAsState()
-    val currentAlbumTitle by viewModel.currentAlbumTitle.collectAsState()
-    val currentAlbumArtUri by viewModel.currentAlbumArtUri.collectAsState()
-    val trackFormatInfo by viewModel.trackFormatInfo.collectAsState()
+    val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
+    val positionMs by viewModel.positionMs.collectAsStateWithLifecycle()
+    val lrcLines by viewModel.lrcLines.collectAsStateWithLifecycle()
+    val upNextQueue by viewModel.upNextQueue.collectAsStateWithLifecycle()
+    val currentQueueIndex by viewModel.currentQueueIndex.collectAsStateWithLifecycle()
+    val currentTrackTitle by viewModel.currentTrackTitle.collectAsStateWithLifecycle()
+    val currentTrackArtist by viewModel.currentTrackArtist.collectAsStateWithLifecycle()
+    val currentAlbumTitle by viewModel.currentAlbumTitle.collectAsStateWithLifecycle()
+    val currentAlbumArtUri by viewModel.currentAlbumArtUri.collectAsStateWithLifecycle()
+    val trackFormatInfo by viewModel.trackFormatInfo.collectAsStateWithLifecycle()
 
-    val currentMediaId by viewModel.currentMediaId.collectAsState()
-    val currentTrackState = viewModel.currentTrack.collectAsState()
+    val currentMediaId by viewModel.currentMediaId.collectAsStateWithLifecycle()
+    val currentTrackState = viewModel.currentTrack.collectAsStateWithLifecycle()
     val currentTrack = currentTrackState.value
-    val shuffleModeEnabled by viewModel.shuffleModeEnabled.collectAsState()
-    val repeatMode by viewModel.repeatMode.collectAsState()
+    val shuffleModeEnabled by viewModel.shuffleModeEnabled.collectAsStateWithLifecycle()
+    val repeatMode by viewModel.repeatMode.collectAsStateWithLifecycle()
 
     var showLyrics by rememberSaveable { mutableStateOf(false) }
 
@@ -133,10 +135,14 @@ fun NowPlayingScreen(
         showLyrics = false
     }
 
-    LaunchedEffect(isPlaying) {
-        while (isPlaying) {
-            viewModel.pollPosition()
-            delay(500)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(isPlaying, lifecycleOwner) {
+        if (!isPlaying) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                viewModel.pollPosition()
+                delay(500)
+            }
         }
     }
 

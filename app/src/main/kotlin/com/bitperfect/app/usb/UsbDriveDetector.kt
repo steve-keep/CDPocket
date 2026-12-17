@@ -60,6 +60,8 @@ class UsbDriveDetector(
     @Volatile
     private var pollingPaused = false
     @Volatile
+    private var appInBackgroundPaused = false
+    @Volatile
     private var interrogateJob: Job? = null
     @Volatile
     private var pollingJob: Job? = null
@@ -668,11 +670,38 @@ class UsbDriveDetector(
 
     fun resumePolling() {
         pollingPaused = false
+        if (appInBackgroundPaused) return
         val currentStatus = _driveStatus.value
         val info = currentStatus.info ?: return
         // Only restart if we have a connected drive
         startPollingLoop(info)
     }
+
+    fun setAppInBackground(inBackground: Boolean, isRipping: Boolean = false) {
+        if (inBackground) {
+            if (isRipping) return
+            if (!appInBackgroundPaused) {
+                appInBackgroundPaused = true
+                pollingJob?.cancel()
+                pollingJob = null
+                reconnectJob?.cancel()
+                reconnectJob = null
+                AppLogger.d(TAG, "Paused USB drive polling while app is in background")
+            }
+        } else {
+            val wasPaused = appInBackgroundPaused
+            appInBackgroundPaused = false
+            if (wasPaused && !pollingPaused && !isRipping && pollingJob?.isActive != true) {
+                val info = _driveStatus.value.info
+                if (info != null && transport != null) {
+                    AppLogger.d(TAG, "Resumed USB drive polling on foreground")
+                    startPollingLoop(info)
+                }
+            }
+        }
+    }
+
+    internal fun isPollingActiveForTest(): Boolean = pollingJob?.isActive == true
 
     fun setEjectingState() {
         val currentStatus = _driveStatus.value
@@ -688,18 +717,19 @@ class UsbDriveDetector(
 
     private fun startPollingLoop(info: DriveInfo) {
         pollingPaused = false
+        if (appInBackgroundPaused) return
         pollingJob?.cancel()
         pollingJob = scope.launch {
             try {
                 var consecutiveTransferFailures = 0
-                while (isActive && !pollingPaused) {
+                while (isActive && !pollingPaused && !appInBackgroundPaused) {
                     val pollInterval = when (_driveStatus.value) {
                         is DriveStatus.SpinningUp    -> 500L
                         is DriveStatus.DetectingDisc -> 250L
                         else                         -> 2000L
                     }
                     delay(pollInterval)
-                    if (!isActive || pollingPaused) break
+                    if (!isActive || pollingPaused || appInBackgroundPaused) break
 
                     val currentTransport = transport
                     val currentOutEndpoint = outEndpoint
@@ -713,7 +743,7 @@ class UsbDriveDetector(
                     }
 
                     val turResult = pollTransferMutex.withLock {
-                        if (!isActive || pollingPaused) return@withLock null
+                        if (!isActive || pollingPaused || appInBackgroundPaused) return@withLock null
                         val cbwTag = currentTransport.nextTag()
                         executeSingleTestUnitReady(currentTransport, currentOutEndpoint, currentInEndpoint, cbwTag)
                     } ?: break

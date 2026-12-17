@@ -236,6 +236,12 @@ open class UpnpManager(
         val seenIps = HashSet<String>()
         var multicastLock: WifiManager.MulticastLock? = null
         var socket: MulticastSocket? = null
+        val cancelHook = coroutineContext[Job]?.invokeOnCompletion {
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+        }
 
         try {
             val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -269,10 +275,11 @@ open class UpnpManager(
             val deadline = System.currentTimeMillis() + DISCOVERY_WINDOW_MS
             val recvBuf = ByteArray(4096)
 
-            while (System.currentTimeMillis() < deadline) {
+            while (isActive && System.currentTimeMillis() < deadline) {
                 val packet = DatagramPacket(recvBuf, recvBuf.size)
                 try {
                     socket.receive(packet)
+                    if (!isActive) break
                     val responseText = String(packet.data, 0, packet.length, Charsets.UTF_8)
                     val location = extractLocationHeader(responseText)
                     val ip = location?.let { loc ->
@@ -307,11 +314,16 @@ open class UpnpManager(
                     }
                 } catch (_: java.net.SocketTimeoutException) {
                     // Continue polling until deadline
+                } catch (_: java.net.SocketException) {
+                    if (!isActive) break
                 }
             }
         } catch (e: Exception) {
-            AppLogger.w(TAG, "SSDP socket error: ${e.message}")
+            if (isActive) {
+                AppLogger.w(TAG, "SSDP socket error: ${e.message}")
+            }
         } finally {
+            cancelHook?.dispose()
             try {
                 socket?.close()
             } catch (_: Exception) {
@@ -367,7 +379,7 @@ open class UpnpManager(
             "http://$ip"
         )
         for (baseUrl in candidates) {
-            val playerStatus = fetchJson("$baseUrl/httpapi.asp?command=getPlayerStatusEx")
+            val playerStatus = fetchJson("$baseUrl/httpapi.asp?command=getPlayerStatusEx") ?: continue
             val status = fetchJson("$baseUrl/httpapi.asp?command=getStatusEx")
             val merged = mergeDeviceJson(ip, baseUrl, playerStatus, status, upnpFallback)
             if (merged != null) {

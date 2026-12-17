@@ -12,6 +12,7 @@ import android.database.ContentObserver
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -132,6 +133,8 @@ open class OutputRepository(
     private val _activeController = MutableStateFlow<WiimOutputController?>(null)
     private var activeCastPlayer: WiimCastPlayer? = null
     private var routingGeneration: Long = 0L
+    @Volatile
+    private var appInForeground: Boolean = true
 
     private val localIsPlaying: Flow<Boolean> = safeFlow(false) { playerRepository.isPlaying }
     private val localPositionMs: Flow<Long> = safeFlow(0L) { playerRepository.positionMs }
@@ -205,21 +208,36 @@ open class OutputRepository(
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            updateWiredHeadsetState()
-            refreshDevices()
+            if (addedDevices != null && addedDevices.isEmpty()) return
+            if (addedDevices == null || addedDevices.any { isWiredAudioType(it.type) }) {
+                updateWiredHeadsetState()
+            }
+            if (addedDevices == null || addedDevices.any { isBluetoothOrUsbAudioType(it.type) }) {
+                refreshDevices()
+            }
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-            updateWiredHeadsetState()
+            if (removedDevices != null && removedDevices.isEmpty()) return
+            if (removedDevices == null || removedDevices.any { isWiredAudioType(it.type) }) {
+                updateWiredHeadsetState()
+            }
             if (removedDevices?.any { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET } == true) {
                 DeviceStateManager.rescanIfNeeded()
             }
-            refreshDevices()
+            if (removedDevices == null || removedDevices.any { isBluetoothOrUsbAudioType(it.type) }) {
+                refreshDevices()
+            }
         }
     }
 
     private val volumeObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
+            onChange(selfChange, null)
+        }
+
+        override fun onChange(selfChange: Boolean, uri: Uri?) {
+            if (!shouldHandleSettingsChangeUri(uri)) return
             if (_activeController.value == null && _activeDevice.value !is OutputDevice.UsbDac) {
                 syncSystemVolumeToFlow()
             }
@@ -352,6 +370,20 @@ open class OutputRepository(
 
     open fun refreshActiveRemotePlayback() {
         _activeController.value?.triggerImmediatePoll()
+    }
+
+    open fun setAppInForeground(inForeground: Boolean) {
+        if (appInForeground == inForeground) return
+        appInForeground = inForeground
+        _activeController.value?.setAppInForeground(inForeground)
+        if (!inForeground) {
+            stopLiveDiscovery()
+        } else {
+            refreshDevices()
+            if (_activeController.value == null && _activeDevice.value !is OutputDevice.UsbDac) {
+                syncSystemVolumeToFlow()
+            }
+        }
     }
 
     // --- Playback delegation ---
@@ -601,6 +633,7 @@ open class OutputRepository(
                         { speakerPreferencesRepository.getAudioDelayMs(target.id) },
                         { handleExternalDisconnect(target) }
                     )
+                    newController.setAppInForeground(appInForeground)
 
                     val connected = try {
                         newController.takeOver(
@@ -887,6 +920,34 @@ open class OutputRepository(
             }
         } catch (_: Exception) {
         }
+    }
+
+    internal fun shouldHandleSettingsChangeUri(uri: Uri?): Boolean {
+        if (uri == null || uri == Settings.System.CONTENT_URI) return true
+        val key = uri.lastPathSegment ?: return true
+        return key.contains("volume", ignoreCase = true)
+    }
+
+    internal fun onVolumeUriChangedForTest(uri: Uri?) {
+        volumeObserver.onChange(false, uri)
+    }
+
+    private fun isWiredAudioType(type: Int): Boolean {
+        return type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
+            type == AudioDeviceInfo.TYPE_AUX_LINE
+    }
+
+    private fun isBluetoothOrUsbAudioType(type: Int): Boolean {
+        return type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            type == AudioDeviceInfo.TYPE_HEARING_AID ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                type == AudioDeviceInfo.TYPE_BLE_BROADCAST)
     }
 
     private fun syncSystemVolumeToFlow() {
