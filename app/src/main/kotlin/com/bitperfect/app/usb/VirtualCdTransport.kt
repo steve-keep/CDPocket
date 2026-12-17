@@ -647,9 +647,10 @@ class VirtualCdTransport(
                 payload[off + 2] = trackNum.toByte()
                 if (msf) {
                     val (m, s, f) = lbaToMsf(lba)
-                    payload[off + 4] = m.toByte()
-                    payload[off + 5] = s.toByte()
-                    payload[off + 6] = f.toByte()
+                    payload[off + 4] = 0
+                    payload[off + 5] = m.toByte()
+                    payload[off + 6] = s.toByte()
+                    payload[off + 7] = f.toByte()
                 } else {
                     payload[off + 4] = (lba shr 24).toByte()
                     payload[off + 5] = (lba shr 16).toByte()

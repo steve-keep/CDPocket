@@ -569,4 +569,474 @@ class ReadTocCommandTest {
         val result = readTocCommand.execute()
         org.junit.Assert.assertNull(result)
     }
+
+    @Test
+    fun `test recovers from CSW Bulk-IN stall on READ TOC`() {
+        val virtualTransport = VirtualCdTransport(
+            initialPreset = VirtualDiscPreset.QUICK_TEST_DISC,
+            simulateSpinUp = false
+        )
+        virtualTransport.injectCswInStall(count = 1)
+
+        val cmd = ReadTocCommand(virtualTransport, null, null)
+        val result = cmd.execute()
+
+        assertNotNull(result)
+        assertEquals(3, result!!.first.trackCount)
+        assertEquals(1500, result.first.leadOutLba)
+        assertEquals(1, virtualTransport.clearInHaltCount)
+        assertEquals("LBA-1Stage-CB10", cmd.usedStrategyName)
+    }
+
+    @Test
+    fun `test recovers from BOT phase error via resetRecovery and Unit Attention sense clear`() {
+        val virtualTransport = VirtualCdTransport(
+            initialPreset = VirtualDiscPreset.QUICK_TEST_DISC,
+            simulateSpinUp = false
+        ).apply {
+            emitUnitAttentionAfterReset = true
+        }
+        virtualTransport.injectCswPhaseError(count = 1)
+
+        val cmd = ReadTocCommand(virtualTransport, null, null)
+        val result = cmd.execute()
+
+        assertNotNull(result)
+        assertEquals(3, result!!.first.trackCount)
+        org.junit.Assert.assertTrue(virtualTransport.resetRecoveryCount >= 1)
+        org.junit.Assert.assertTrue(virtualTransport.requestSenseCommandCount >= 1)
+        org.junit.Assert.assertFalse(virtualTransport.unitAttentionPending)
+    }
+
+    @Test
+    fun `test falls back to 2-stage header-first when 804-byte READ TOC fails`() {
+        val fakeToc = createFakeTocData(150, isCdExtra = false)
+        val exactTocLen = (((fakeToc[0].toInt() and 0xFF) shl 8) or (fakeToc[1].toInt() and 0xFF)) + 2 // 36 bytes
+        val requestedAllocLengths = mutableListOf<Int>()
+
+        val bridgeTransport = object : UsbTransport {
+            private var pendingData = ByteArray(0)
+            private var pendingCsw = ByteArray(0)
+
+            override fun nextTag(): Int = 10
+            override fun clearEndpointHalt(endpoint: UsbEndpoint?): Boolean = true
+            override fun clearStallAfterTransferFailure(endpoint: UsbEndpoint?, isIn: Boolean): Boolean = true
+            override fun resetRecovery(): Boolean = true
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
+                return if (length == 31 && ByteBuffer.wrap(buffer, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(0) == 0x43425355) {
+                    val tag = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN).getInt(4)
+                    val opcode = buffer[15].toInt() and 0xFF
+                    if (opcode == 0x43) {
+                        val allocLen = ((buffer[22].toInt() and 0xFF) shl 8) or (buffer[23].toInt() and 0xFF)
+                        requestedAllocLengths.add(allocLen)
+                        if (allocLen == 804) {
+                            // Simulate JMicron bridge stalling/failing on oversized 804-byte READ TOC
+                            pendingData = ByteArray(0)
+                            pendingCsw = buildCsw(tag, 804, 0x01)
+                        } else {
+                            pendingData = fakeToc.copyOf(minOf(allocLen, exactTocLen))
+                            pendingCsw = buildCsw(tag, 0, 0x00)
+                        }
+                    } else if (opcode == 0x03) { // REQUEST SENSE
+                        pendingData = ByteArray(18).apply {
+                            this[0] = 0x70
+                            this[2] = 0x05 // ILLEGAL REQUEST
+                            this[12] = 0x24
+                        }
+                        pendingCsw = buildCsw(tag, 0, 0x00)
+                    }
+                    31
+                } else if (pendingData.isNotEmpty()) {
+                    val n = minOf(length, pendingData.size)
+                    System.arraycopy(pendingData, 0, buffer, 0, n)
+                    pendingData = ByteArray(0)
+                    n
+                } else if (pendingCsw.isNotEmpty()) {
+                    val n = minOf(length, pendingCsw.size)
+                    System.arraycopy(pendingCsw, 0, buffer, 0, n)
+                    pendingCsw = ByteArray(0)
+                    n
+                } else {
+                    -1
+                }
+            }
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int {
+                val tmp = ByteArray(length)
+                val n = bulkTransfer(endpoint, tmp, length, timeout)
+                if (n > 0) System.arraycopy(tmp, 0, buffer, offset, n)
+                return n
+            }
+        }
+
+        val cmd = ReadTocCommand(bridgeTransport, outEndpoint, inEndpoint)
+        val result = cmd.execute()
+
+        assertNotNull(result)
+        assertEquals(listOf(804, 4, exactTocLen), requestedAllocLengths)
+        assertEquals("LBA-2Stage-CB10", cmd.usedStrategyName)
+        assertEquals(3, result!!.first.trackCount)
+        assertEquals(150, result.first.tracks[0].lba)
+        assertEquals(30150, result.first.leadOutLba)
+    }
+
+    @Test
+    fun `test retries primary strategy after Unit Attention SK=06`() {
+        val fakeToc = createFakeTocData(150)
+        var readTocCount = 0
+
+        val uaTransport = object : UsbTransport {
+            private var pendingData = ByteArray(0)
+            private var pendingCsw = ByteArray(0)
+            override fun nextTag(): Int = 11
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
+                if (length == 31 && ByteBuffer.wrap(buffer, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(0) == 0x43425355) {
+                    val tag = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN).getInt(4)
+                    val opcode = buffer[15].toInt() and 0xFF
+                    if (opcode == 0x43) {
+                        readTocCount++
+                        if (readTocCount == 1) {
+                            pendingData = ByteArray(0)
+                            pendingCsw = buildCsw(tag, 804, 0x01)
+                        } else {
+                            pendingData = fakeToc.copyOf(36)
+                            pendingCsw = buildCsw(tag, 0, 0x00)
+                        }
+                    } else if (opcode == 0x03) {
+                        pendingData = ByteArray(18).apply {
+                            this[0] = 0x70
+                            this[2] = 0x06 // UNIT ATTENTION
+                            this[12] = 0x28
+                        }
+                        pendingCsw = buildCsw(tag, 0, 0x00)
+                    }
+                    return 31
+                } else if (pendingData.isNotEmpty()) {
+                    val n = minOf(length, pendingData.size)
+                    System.arraycopy(pendingData, 0, buffer, 0, n)
+                    pendingData = ByteArray(0)
+                    return n
+                } else if (pendingCsw.isNotEmpty()) {
+                    val n = minOf(length, pendingCsw.size)
+                    System.arraycopy(pendingCsw, 0, buffer, 0, n)
+                    pendingCsw = ByteArray(0)
+                    return n
+                }
+                return -1
+            }
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, length, timeout)
+        }
+
+        val cmd = ReadTocCommand(uaTransport, outEndpoint, inEndpoint)
+        val result = cmd.execute()
+
+        assertNotNull(result)
+        assertEquals(2, readTocCount)
+        assertEquals("LBA-1Stage-CB10", cmd.usedStrategyName)
+    }
+
+    @Test
+    fun `test falls back to MSF Format 0x00 using MMC-6 +5 +6 +7 byte offsets`() {
+        val msfToc = createFakeMsfTocData(listOf(150, 10150, 20150), leadOutLba = 30150)
+
+        val msfOnlyTransport = object : UsbTransport {
+            private var pendingData = ByteArray(0)
+            private var pendingCsw = ByteArray(0)
+            override fun nextTag(): Int = 12
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
+                if (length == 31 && ByteBuffer.wrap(buffer, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(0) == 0x43425355) {
+                    val tag = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN).getInt(4)
+                    val opcode = buffer[15].toInt() and 0xFF
+                    if (opcode == 0x43) {
+                        val msf = (buffer[16].toInt() and 0x02) != 0
+                        val allocLen = ((buffer[22].toInt() and 0xFF) shl 8) or (buffer[23].toInt() and 0xFF)
+                        if (!msf) {
+                            pendingData = ByteArray(0)
+                            pendingCsw = buildCsw(tag, allocLen, 0x01)
+                        } else {
+                            pendingData = msfToc.copyOf(minOf(allocLen, msfToc.size))
+                            pendingCsw = buildCsw(tag, 0, 0x00)
+                        }
+                    } else if (opcode == 0x03) {
+                        pendingData = ByteArray(18).apply {
+                            this[0] = 0x70
+                            this[2] = 0x05 // ILLEGAL REQUEST
+                            this[12] = 0x24
+                        }
+                        pendingCsw = buildCsw(tag, 0, 0x00)
+                    }
+                    return 31
+                } else if (pendingData.isNotEmpty()) {
+                    val n = minOf(length, pendingData.size)
+                    System.arraycopy(pendingData, 0, buffer, 0, n)
+                    pendingData = ByteArray(0)
+                    return n
+                } else if (pendingCsw.isNotEmpty()) {
+                    val n = minOf(length, pendingCsw.size)
+                    System.arraycopy(pendingCsw, 0, buffer, 0, n)
+                    pendingCsw = ByteArray(0)
+                    return n
+                }
+                return -1
+            }
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, length, timeout)
+        }
+
+        val cmd = ReadTocCommand(msfOnlyTransport, outEndpoint, inEndpoint)
+        val result = cmd.execute()
+
+        assertNotNull(result)
+        assertEquals("MSF-2Stage-CB10", cmd.usedStrategyName)
+        val toc = result!!.first
+        assertEquals(150, toc.tracks[0].lba)
+        assertEquals(10150, toc.tracks[1].lba)
+        assertEquals(20150, toc.tracks[2].lba)
+        assertEquals(30150, toc.leadOutLba)
+    }
+
+    @Test
+    fun `test prioritizes and succeeds with 12-byte CDB for Subclass 2 ATAPI bridge`() {
+        val fakeToc = createFakeTocData(150).copyOf(36)
+        val observedCbLengths = mutableListOf<Int>()
+
+        val atapiTransport = object : UsbTransport {
+            private var pendingData = ByteArray(0)
+            private var pendingCsw = ByteArray(0)
+            override fun nextTag(): Int = 13
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
+                if (length == 31 && ByteBuffer.wrap(buffer, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(0) == 0x43425355) {
+                    val tag = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN).getInt(4)
+                    val cbLen = buffer[14].toInt() and 0xFF
+                    val opcode = buffer[15].toInt() and 0xFF
+                    if (opcode == 0x43) {
+                        observedCbLengths.add(cbLen)
+                        val allocLen = ((buffer[22].toInt() and 0xFF) shl 8) or (buffer[23].toInt() and 0xFF)
+                        if (cbLen != 12) {
+                            pendingData = ByteArray(0)
+                            pendingCsw = buildCsw(tag, allocLen, 0x01)
+                        } else {
+                            pendingData = fakeToc.copyOf(minOf(allocLen, fakeToc.size))
+                            pendingCsw = buildCsw(tag, 0, 0x00)
+                        }
+                    } else if (opcode == 0x03) {
+                        pendingData = ByteArray(18).apply {
+                            this[0] = 0x70
+                            this[2] = 0x05
+                            this[12] = 0x24
+                        }
+                        pendingCsw = buildCsw(tag, 0, 0x00)
+                    }
+                    return 31
+                } else if (pendingData.isNotEmpty()) {
+                    val n = minOf(length, pendingData.size)
+                    System.arraycopy(pendingData, 0, buffer, 0, n)
+                    pendingData = ByteArray(0)
+                    return n
+                } else if (pendingCsw.isNotEmpty()) {
+                    val n = minOf(length, pendingCsw.size)
+                    System.arraycopy(pendingCsw, 0, buffer, 0, n)
+                    pendingCsw = ByteArray(0)
+                    return n
+                }
+                return -1
+            }
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, length, timeout)
+        }
+
+        val cmd = ReadTocCommand(atapiTransport, outEndpoint, inEndpoint, interfaceSubclass = 2)
+        val result = cmd.execute()
+
+        assertNotNull(result)
+        assertEquals("LBA-2Stage-CB12", cmd.usedStrategyName)
+        assertEquals(listOf(10, 12, 12), observedCbLengths)
+        assertEquals(3, result!!.first.trackCount)
+    }
+
+    @Test
+    fun `test reassembles fragmented multi-packet Bulk-IN TOC read`() {
+        val fakeToc = createFakeTocData(150).copyOf(36)
+        var readOffset = 0
+        var cswPending = false
+
+        val fragmentedTransport = object : UsbTransport {
+            override fun nextTag(): Int = 14
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
+                return if (length == 31) {
+                    readOffset = 0
+                    cswPending = false
+                    31
+                } else if (length == 13 && cswPending) {
+                    val csw = buildCsw(14, 0, 0x00)
+                    System.arraycopy(csw, 0, buffer, 0, 13)
+                    cswPending = false
+                    13
+                } else if (!cswPending) {
+                    val firstChunk = 12
+                    System.arraycopy(fakeToc, 0, buffer, 0, firstChunk)
+                    readOffset = firstChunk
+                    firstChunk
+                } else {
+                    -1
+                }
+            }
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int {
+                if (cswPending) return 0
+                val remaining = fakeToc.size - readOffset
+                val toCopy = minOf(length, remaining)
+                System.arraycopy(fakeToc, readOffset, buffer, offset, toCopy)
+                readOffset += toCopy
+                if (readOffset >= fakeToc.size) {
+                    cswPending = true
+                }
+                return toCopy
+            }
+        }
+
+        val cmd = ReadTocCommand(fragmentedTransport, outEndpoint, inEndpoint)
+        val result = cmd.execute()
+
+        assertNotNull(result)
+        assertEquals(3, result!!.first.trackCount)
+        assertEquals(150, result.first.tracks[0].lba)
+        assertEquals(30150, result.first.leadOutLba)
+    }
+
+    @Test
+    fun `test CD-Extra uses MMC-6 +5 +6 +7 MSF offsets for Session 1 fallback`() {
+        val mainToc = createFakeTocData(150, isCdExtra = true).copyOf(44)
+        val session1Msf = createFakeMsfTocData(listOf(150, 10150, 20150), leadOutLba = 25150)
+
+        val cdExtraTransport = object : UsbTransport {
+            private var pendingData = ByteArray(0)
+            private var pendingCsw = ByteArray(0)
+            override fun nextTag(): Int = 15
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
+                if (length == 31 && ByteBuffer.wrap(buffer, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(0) == 0x43425355) {
+                    val tag = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN).getInt(4)
+                    val opcode = buffer[15].toInt() and 0xFF
+                    if (opcode == 0x43) {
+                        val msf = (buffer[16].toInt() and 0x02) != 0
+                        val format = buffer[17].toInt() and 0x0F
+                        val session = buffer[21].toInt() and 0xFF
+                        val allocLen = ((buffer[22].toInt() and 0xFF) shl 8) or (buffer[23].toInt() and 0xFF)
+                        when {
+                            format == 0x02 -> {
+                                // Drive does not support Full TOC Format 0x02
+                                pendingData = ByteArray(0)
+                                pendingCsw = buildCsw(tag, allocLen, 0x01)
+                            }
+                            msf && format == 0x00 && session == 1 -> {
+                                pendingData = session1Msf
+                                pendingCsw = buildCsw(tag, 0, 0x00)
+                            }
+                            else -> {
+                                pendingData = mainToc
+                                pendingCsw = buildCsw(tag, 0, 0x00)
+                            }
+                        }
+                    } else if (opcode == 0x03) {
+                        pendingData = ByteArray(18).apply { this[0] = 0x70; this[2] = 0x05; this[12] = 0x24 }
+                        pendingCsw = buildCsw(tag, 0, 0x00)
+                    }
+                    return 31
+                } else if (pendingData.isNotEmpty()) {
+                    val n = minOf(length, pendingData.size)
+                    System.arraycopy(pendingData, 0, buffer, 0, n)
+                    pendingData = ByteArray(0)
+                    return n
+                } else if (pendingCsw.isNotEmpty()) {
+                    val n = minOf(length, pendingCsw.size)
+                    System.arraycopy(pendingCsw, 0, buffer, 0, n)
+                    pendingCsw = ByteArray(0)
+                    return n
+                }
+                return -1
+            }
+
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, length, timeout)
+
+            override fun bulkTransferFully(endpoint: UsbEndpoint, buffer: ByteArray, maxLength: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, maxLength, timeout)
+        }
+
+        val cmd = ReadTocCommand(cdExtraTransport, outEndpoint, inEndpoint)
+        val result = cmd.execute()
+
+        assertNotNull(result)
+        val toc = result!!.first
+        assertEquals(com.bitperfect.core.models.AudioLeadOutSource.SESSION1_MSF, toc.audioLeadOutSource)
+        assertEquals(25150, toc.audioLeadOutLba)
+    }
+
+    @Test
+    fun `test sets lastDiagnostics when all READ TOC strategies fail`() {
+        `when`(transport.bulkTransfer(
+            any(UsbEndpoint::class.java) ?: inEndpoint,
+            any(ByteArray::class.java) ?: ByteArray(0),
+            anyInt(),
+            anyInt()
+        )).thenReturn(-1)
+
+        val result = readTocCommand.execute()
+        org.junit.Assert.assertNull(result)
+        assertNotNull(readTocCommand.lastDiagnostics)
+        org.junit.Assert.assertTrue(readTocCommand.lastDiagnostics!!.contains("LBA-1Stage-CB10"))
+    }
+
+    private fun buildCsw(tag: Int, residue: Int, status: Byte): ByteArray {
+        val csw = ByteArray(13)
+        ByteBuffer.wrap(csw).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(0x53425355)
+            putInt(tag)
+            putInt(residue)
+            put(status)
+        }
+        return csw
+    }
+
+    private fun createFakeMsfTocData(trackLbas: List<Int>, leadOutLba: Int): ByteArray {
+        val entryCount = trackLbas.size + 1
+        val tocDataLength = 2 + (entryCount * 8)
+        val tocData = ByteArray(2 + tocDataLength)
+        val bb = ByteBuffer.wrap(tocData).order(ByteOrder.BIG_ENDIAN)
+        bb.putShort(tocDataLength.toShort())
+        bb.put(1.toByte())
+        bb.put(trackLbas.size.toByte())
+        bb.position(4)
+
+        trackLbas.forEachIndexed { idx, lba ->
+            bb.put(0)
+            bb.put(0x10)
+            bb.put((idx + 1).toByte())
+            bb.put(0)
+            bb.put(0) // Reserved byte +4
+            bb.put((lba / 75 / 60).toByte())
+            bb.put(((lba / 75) % 60).toByte())
+            bb.put((lba % 75).toByte())
+        }
+
+        bb.put(0)
+        bb.put(0x10)
+        bb.put(0xAA.toByte())
+        bb.put(0)
+        bb.put(0) // Reserved byte +4
+        bb.put((leadOutLba / 75 / 60).toByte())
+        bb.put(((leadOutLba / 75) % 60).toByte())
+        bb.put((leadOutLba % 75).toByte())
+        return tocData
+    }
 }

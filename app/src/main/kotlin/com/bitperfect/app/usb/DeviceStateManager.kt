@@ -130,4 +130,6 @@ object DeviceStateManager {
     fun getTransport(): UsbTransport? = usbDriveDetector?.transport
     fun getInEndpoint(): UsbEndpoint? = usbDriveDetector?.inEndpoint
     fun getOutEndpoint(): UsbEndpoint? = usbDriveDetector?.outEndpoint
+    fun getLastTocDiagnostics(): String? = usbDriveDetector?.lastTocDiagnostics
+    fun getCurrentDriveStatus(): DriveStatus? = if (::driveStatus.isInitialized) driveStatus.value else null
 }

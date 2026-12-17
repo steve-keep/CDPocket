@@ -89,6 +89,18 @@ internal fun UsbTransport.transferIn(
     bulkTransfer(requireNotNull(endpoint) { "USB in-endpoint required" }, buffer, length, timeout)
 }
 
+internal fun UsbTransport.transferIn(
+    endpoint: UsbEndpoint?,
+    buffer: ByteArray,
+    offset: Int,
+    length: Int,
+    timeout: Int
+): Int = if (this is VirtualEndpointlessTransport) {
+    bulkTransferIn(buffer, offset, length, timeout)
+} else {
+    bulkTransfer(requireNotNull(endpoint) { "USB in-endpoint required" }, buffer, offset, length, timeout)
+}
+
 internal fun UsbTransport.transferInFully(
     endpoint: UsbEndpoint?,
     buffer: ByteArray,

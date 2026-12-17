@@ -74,6 +74,10 @@ class UsbDriveDetector(
     @Volatile
     private var virtualTransport: VirtualCdTransport? = null
 
+    @Volatile
+    var lastTocDiagnostics: String? = null
+        private set
+
     val isVirtualDriveActive: Boolean
         get() = virtualTransport != null || transport is VirtualEndpointlessTransport
 
@@ -319,9 +323,13 @@ class UsbDriveDetector(
             val cbwTag = vTransport.nextTag()
             when (executeSingleTestUnitReady(vTransport, null, null, cbwTag)) {
                 TurResult.READY -> {
-                    val tocResult = readTocWithRetry(vTransport, null, null)
+                    val tocResult = readTocWithRetry(vTransport, null, null, info.usbInterfaceSubclass)
                     if (tocResult != null) {
-                        _driveStatus.value = DriveStatus.DiscReady(info, tocResult.first, tocResult.second)
+                        _driveStatus.value = DriveStatus.DiscReady(
+                            info.copy(tocReadMethod = tocResult.method),
+                            tocResult.toc,
+                            tocResult.rawToc
+                        )
                     } else {
                         _driveStatus.value = DriveStatus.Error("Failed to read virtual disc layout", info)
                     }
@@ -583,7 +591,9 @@ class UsbDriveDetector(
             val info = baseInfo.copy(
                 vendorId = device.vendorId,
                 productId = device.productId,
-                devicePath = device.deviceName
+                devicePath = device.deviceName,
+                usbInterfaceSubclass = massStorageInterface.interfaceSubclass,
+                usbInterfaceProtocol = massStorageInterface.interfaceProtocol
             )
 
             // Single TUR during interrogation — just establish initial state.
@@ -591,9 +601,13 @@ class UsbDriveDetector(
             val cbwTag = transportLocal.nextTag()
             when (executeSingleTestUnitReady(transportLocal, outEndpoint, inEndpoint, cbwTag)) {
                 TurResult.READY -> {
-                    val tocResult = readTocWithRetry(transportLocal, outEndpoint, inEndpoint)
+                    val tocResult = readTocWithRetry(transportLocal, outEndpoint, inEndpoint, info.usbInterfaceSubclass)
                     if (tocResult != null) {
-                        _driveStatus.value = DriveStatus.DiscReady(info, tocResult.first, tocResult.second)
+                        _driveStatus.value = DriveStatus.DiscReady(
+                            info.copy(tocReadMethod = tocResult.method),
+                            tocResult.toc,
+                            tocResult.rawToc
+                        )
                     } else {
                         _driveStatus.value = DriveStatus.Error("Failed to read disc layout", info)
                     }
@@ -724,9 +738,15 @@ class UsbDriveDetector(
                     when (effectiveResult) {
                         TurResult.READY -> {
                             if (currentStatus !is DriveStatus.DiscReady) {
-                                val tocResult = readTocWithRetry(currentTransport, currentOutEndpoint, currentInEndpoint)
+                                val tocResult = readTocWithRetry(
+                                    currentTransport,
+                                    currentOutEndpoint,
+                                    currentInEndpoint,
+                                    info.usbInterfaceSubclass
+                                )
                                 if (tocResult != null) {
-                                    val newStatus = DriveStatus.DiscReady(info, tocResult.first, tocResult.second)
+                                    val updatedInfo = info.copy(tocReadMethod = tocResult.method)
+                                    val newStatus = DriveStatus.DiscReady(updatedInfo, tocResult.toc, tocResult.rawToc)
                                     UsbDebugLogger.log("State transition: ${_driveStatus.value} -> $newStatus")
                                     _driveStatus.value = newStatus
                                 } else {
@@ -909,23 +929,36 @@ class UsbDriveDetector(
         return TurResult.READY
     }
 
-    private suspend fun readTocWithRetry(transport: UsbTransport, outEndpoint: UsbEndpoint?, inEndpoint: UsbEndpoint?): Pair<com.bitperfect.core.models.DiscToc, ByteArray>? {
-        val tocCommand = ReadTocCommand(transport, outEndpoint, inEndpoint)
+    private data class TocReadResult(
+        val toc: com.bitperfect.core.models.DiscToc,
+        val rawToc: ByteArray,
+        val method: String?
+    )
+
+    private suspend fun readTocWithRetry(
+        transport: UsbTransport,
+        outEndpoint: UsbEndpoint?,
+        inEndpoint: UsbEndpoint?,
+        interfaceSubclass: Int? = null
+    ): TocReadResult? {
+        val tocCommand = ReadTocCommand(transport, outEndpoint, inEndpoint, interfaceSubclass)
         var tocResult: Pair<com.bitperfect.core.models.DiscToc, ByteArray>? = null
         for (attempt in 1..3) {
             if (pollingPaused) break
             tocResult = pollTransferMutex.withLock {
                 if (pollingPaused) null else tocCommand.execute()
             }
-            if (tocResult != null) break
+            lastTocDiagnostics = tocCommand.lastDiagnostics
+            if (tocResult != null) {
+                return TocReadResult(tocResult.first, tocResult.second, tocCommand.usedStrategyName)
+            }
+            UsbDebugLogger.log("TOC read attempt $attempt/3 failed: ${tocCommand.lastDiagnostics}")
             if (attempt < 3 && !pollingPaused) {
                 delay(500)
             }
         }
-        if (tocResult == null) {
-            AppLogger.w(TAG, "TOC is null after DiscReady")
-        }
-        return tocResult
+        AppLogger.w(TAG, "TOC is null after DiscReady (${tocCommand.lastDiagnostics})")
+        return null
     }
 
     private fun executeRequestSense(transport: UsbTransport, outEndpoint: UsbEndpoint?, inEndpoint: UsbEndpoint?, tag: Int): SenseResult {
@@ -987,7 +1020,10 @@ data class DriveInfo(
     val isOptical: Boolean,
     val vendorId: Int? = null,
     val productId: Int? = null,
-    val devicePath: String = ""
+    val devicePath: String = "",
+    val usbInterfaceSubclass: Int? = null,
+    val usbInterfaceProtocol: Int? = null,
+    val tocReadMethod: String? = null
 ) {
     fun driveId(): String {
         return listOfNotNull(vendor, model, firmware)

@@ -1254,4 +1254,88 @@ class UsbDriveDetectorTest {
         assertTrue("TUR must have completed before pausePolling returned", observedTurFinishedWhenPauseReturned.get())
         detector.destroy()
     }
+
+    @Test
+    fun `interrogateDevice captures interface subclass protocol and tocReadMethod on DiscReady`() {
+        val inquiryData = ByteArray(36).apply { this[0] = 0x05 }
+        val fakeTransport = FakeUsbTransport(
+            inquiryResponse = inquiryData,
+            turCswStatus = 0,
+            tocResponse = createSyntheticTocResponse()
+        )
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val detector = UsbDriveDetector(context) { _ -> fakeTransport }
+
+        val (cdDevice, usbInterface) = createMockMassStorageDevice("/dev/bus/usb/001/020", vendorId = 0x152D, productId = 0x2338)
+        org.mockito.Mockito.`when`(usbInterface.interfaceProtocol).thenReturn(80)
+        val connection = mock(android.hardware.usb.UsbDeviceConnection::class.java)
+        org.mockito.Mockito.`when`(connection.claimInterface(usbInterface, true)).thenReturn(true)
+
+        val deviceMap = hashMapOf(cdDevice.deviceName to cdDevice)
+        val mockUsbManager = mock(android.hardware.usb.UsbManager::class.java)
+        org.mockito.Mockito.`when`(mockUsbManager.deviceList).thenReturn(deviceMap)
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(cdDevice)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockUsbManager.openDevice(cdDevice)).thenReturn(connection)
+
+        val managerField = UsbDriveDetector::class.java.getDeclaredField("usbManager")
+        managerField.isAccessible = true
+        managerField.set(detector, mockUsbManager)
+
+        detector.onDeviceAttached(cdDevice)
+
+        var attempts = 0
+        while (detector.driveStatus.value !is DriveStatus.DiscReady && attempts < 100) {
+            Thread.sleep(50)
+            attempts++
+        }
+
+        val ready = detector.driveStatus.value as? DriveStatus.DiscReady
+        assertNotNull("Expected DiscReady status", ready)
+        assertEquals(6, ready!!.info.usbInterfaceSubclass)
+        assertEquals(80, ready.info.usbInterfaceProtocol)
+        assertEquals("LBA-1Stage-CB10", ready.info.tocReadMethod)
+        detector.destroy()
+    }
+
+    @Test
+    fun `interrogateDevice records lastTocDiagnostics when readToc fails`() {
+        val inquiryData = ByteArray(36).apply { this[0] = 0x05 }
+        val fakeTransport = FakeUsbTransport(
+            inquiryResponse = inquiryData,
+            turCswStatus = 0,
+            tocResponse = createSyntheticTocResponse(),
+            tocCswStatus = 1
+        )
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val detector = UsbDriveDetector(context) { _ -> fakeTransport }
+
+        val (cdDevice, usbInterface) = createMockMassStorageDevice("/dev/bus/usb/001/021", vendorId = 0x152D, productId = 0x2338)
+        val connection = mock(android.hardware.usb.UsbDeviceConnection::class.java)
+        org.mockito.Mockito.`when`(connection.claimInterface(usbInterface, true)).thenReturn(true)
+
+        val deviceMap = hashMapOf(cdDevice.deviceName to cdDevice)
+        val mockUsbManager = mock(android.hardware.usb.UsbManager::class.java)
+        org.mockito.Mockito.`when`(mockUsbManager.deviceList).thenReturn(deviceMap)
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(cdDevice)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockUsbManager.openDevice(cdDevice)).thenReturn(connection)
+
+        val managerField = UsbDriveDetector::class.java.getDeclaredField("usbManager")
+        managerField.isAccessible = true
+        managerField.set(detector, mockUsbManager)
+
+        detector.onDeviceAttached(cdDevice)
+
+        var attempts = 0
+        while (detector.driveStatus.value !is DriveStatus.Error && attempts < 100) {
+            Thread.sleep(50)
+            attempts++
+        }
+
+        val err = detector.driveStatus.value as? DriveStatus.Error
+        assertNotNull("Expected Error status when READ TOC fails", err)
+        assertEquals("Failed to read disc layout", err!!.message)
+        assertNotNull(detector.lastTocDiagnostics)
+        assertTrue(detector.lastTocDiagnostics!!.contains("LBA-1Stage-CB10"))
+        detector.destroy()
+    }
 }

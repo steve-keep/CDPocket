@@ -887,9 +887,11 @@ private fun sendDebugInfo(context: android.content.Context, driveInfo: DriveInfo
     if (driveInfo != null) {
         sb.appendLine("- Vendor: ${driveInfo.vendor}")
         sb.appendLine("- Model: ${driveInfo.model}")
+        sb.appendLine("- Firmware: ${driveInfo.firmware ?: "Unknown"}")
     } else {
         sb.appendLine("- Vendor: None")
         sb.appendLine("- Model: None")
+        sb.appendLine("- Firmware: None")
     }
     sb.appendLine()
 
@@ -898,10 +900,14 @@ private fun sendDebugInfo(context: android.content.Context, driveInfo: DriveInfo
         sb.appendLine("- Vendor ID: ${driveInfo.vendorId} (0x${driveInfo.vendorId?.toString(16)?.uppercase()})")
         sb.appendLine("- Product ID: ${driveInfo.productId} (0x${driveInfo.productId?.toString(16)?.uppercase()})")
         sb.appendLine("- Device Path: ${driveInfo.devicePath}")
+        sb.appendLine("- Interface Subclass: ${driveInfo.usbInterfaceSubclass ?: "Unknown"}")
+        sb.appendLine("- Interface Protocol: ${driveInfo.usbInterfaceProtocol ?: "Unknown"}")
     } else {
         sb.appendLine("- Vendor ID: None")
         sb.appendLine("- Product ID: None")
         sb.appendLine("- Device Path: None")
+        sb.appendLine("- Interface Subclass: None")
+        sb.appendLine("- Interface Protocol: None")
     }
     sb.appendLine()
 
@@ -912,9 +918,12 @@ private fun sendDebugInfo(context: android.content.Context, driveInfo: DriveInfo
     sb.appendLine("- Read Offset: ${offset ?: "Unknown"} samples")
     sb.appendLine()
 
-    sb.appendLine("## Transport Settings")
-    sb.appendLine("- Compatibility Mode: Enabled")
-    sb.appendLine("- Compatibility Cached: No")
+    sb.appendLine("## Transport Diagnostics")
+    sb.appendLine("- TOC Read Method: ${driveInfo?.tocReadMethod ?: "None"}")
+    val tocDiagnostics = DeviceStateManager.getLastTocDiagnostics()
+    if (!tocDiagnostics.isNullOrBlank()) {
+        sb.appendLine("- Last TOC Diagnostics: $tocDiagnostics")
+    }
     sb.appendLine()
 
     sb.appendLine("## Phone Information")
@@ -926,7 +935,12 @@ private fun sendDebugInfo(context: android.content.Context, driveInfo: DriveInfo
     sb.appendLine("## Disc")
     val arId = toc?.let { com.bitperfect.core.utils.computeAccurateRipDiscId(it) }
     if (toc == null) {
-        sb.appendLine("No disc inserted")
+        val currentStatus = DeviceStateManager.getCurrentDriveStatus()
+        if (currentStatus is com.bitperfect.app.usb.DriveStatus.Error) {
+            sb.appendLine("Error: ${currentStatus.message}")
+        } else {
+            sb.appendLine("No disc inserted")
+        }
     } else {
         sb.appendLine("- Track count: ${toc.trackCount}")
         sb.appendLine("- Lead-out LBA: ${toc.leadOutLba}")
