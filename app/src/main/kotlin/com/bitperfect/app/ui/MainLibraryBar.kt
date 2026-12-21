@@ -52,15 +52,15 @@ fun MainLibraryBar(
                 drawRect(
                     brush = Brush.verticalGradient(
                         colorStops = arrayOf(
-                            0.0f to scrimColor.copy(alpha = 0.94f),
-                            0.48f to scrimColor.copy(alpha = 0.78f),
-                            0.78f to scrimColor.copy(alpha = 0.34f),
+                            0.0f to scrimColor.copy(alpha = 1.0f),
+                            0.62f to scrimColor.copy(alpha = 0.96f),
+                            0.82f to scrimColor.copy(alpha = 0.72f),
                             1.0f to Color.Transparent
                         )
                     )
                 )
             }
-            .padding(bottom = 16.dp)
+            .padding(bottom = 24.dp)
             .testTag("main_library_bar_scrim")
     ) {
         CenterAlignedTopAppBar(

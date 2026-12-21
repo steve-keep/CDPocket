@@ -1158,4 +1158,73 @@ class AppViewModelTest {
             advanceUntilIdle()
         }
     }
+
+    @Test
+    fun `UPnP currentAlbumArtUri follows live external track and suppresses mismatched artwork`() = runTest(testScheduler) {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val activeDeviceFlow = MutableStateFlow<com.bitperfect.core.output.OutputDevice>(
+            com.bitperfect.core.output.OutputDevice.Upnp(
+                udn = "uuid:wiim-living-room",
+                friendlyName = "Living Room",
+                ipAddress = "192.168.1.50"
+            )
+        )
+        val externalTrackFlow = MutableStateFlow<TrackInfo?>(null)
+        val displayedTitleFlow = MutableStateFlow<String?>("Everything Zen")
+        val queueIndexFlow = MutableStateFlow(0)
+
+        val mockOutputRepo = fakeOutputRepository(application, mockRepository)
+        io.mockk.every { mockOutputRepo.activeDevice } returns activeDeviceFlow
+        io.mockk.every { mockOutputRepo.currentExternalTrack } returns externalTrackFlow
+        io.mockk.every { mockOutputRepo.currentTrackTitle } returns displayedTitleFlow
+        io.mockk.every { mockOutputRepo.currentTrackIndex } returns queueIndexFlow
+
+        val mockLibraryRepo = org.mockito.Mockito.mock(com.bitperfect.app.library.LibraryRepository::class.java)
+        org.mockito.Mockito.`when`(mockLibraryRepo.onLibraryUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLibrary(org.mockito.Mockito.any())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getTotalTracks(org.mockito.Mockito.any())).thenReturn(0)
+        org.mockito.Mockito.`when`(mockLibraryRepo.getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLatestRippedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+
+        val bushTrack = TrackInfo(
+            id = 10L, title = "Everything Zen", artist = "Bush", albumTitle = "Sixteen Stone",
+            durationMs = 278000L, trackNumber = 1, filePath = null, dataPath = null, albumId = 101L, discNumber = 1
+        )
+        val karnivoolTrack = TrackInfo(
+            id = 20L, title = "Aozora", artist = "Karnivool", albumTitle = "Asymmetry",
+            durationMs = 290000L, trackNumber = 1, filePath = null, dataPath = null, albumId = 202L, discNumber = 1
+        )
+
+        val vm = AppViewModel(application, mockRepository, mockOutputRepo, mockLibraryRepo, testDispatcher, lookupMusicBrainz = { null })
+        val artJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.currentAlbumArtUri.collect {}
+        }
+        val titleJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.currentTrackTitle.collect {}
+        }
+        try {
+            // Seed stale _playingTracks with Bush
+            vm.playAlbum(listOf(bushTrack))
+            externalTrackFlow.value = bushTrack
+            displayedTitleFlow.value = "Everything Zen"
+            advanceUntilIdle()
+            assertEquals("content://media/external/audio/albumart/101", vm.currentAlbumArtUri.value?.toString())
+
+            // Queue mutation updates live external controller track to Karnivool while _playingTracks still holds Bush at index 0
+            externalTrackFlow.value = karnivoolTrack
+            displayedTitleFlow.value = "Aozora"
+            advanceUntilIdle()
+            assertEquals("content://media/external/audio/albumart/202", vm.currentAlbumArtUri.value?.toString())
+
+            // If remote speaker reports a different title than the queued track, suppress wrong cover art
+            displayedTitleFlow.value = "External Stream Track"
+            advanceUntilIdle()
+            assertNull(vm.currentAlbumArtUri.value)
+        } finally {
+            artJob.cancel()
+            titleJob.cancel()
+            vm.viewModelScope.cancel()
+            advanceUntilIdle()
+        }
+    }
 }

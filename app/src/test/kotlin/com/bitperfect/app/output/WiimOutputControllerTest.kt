@@ -687,4 +687,32 @@ class WiimOutputControllerTest {
 
         controller.release()
     }
+
+    @Test
+    fun `resolveTrackIndexAfterMove tracks the playing item across reorders`() {
+        // Playing item moved directly
+        assertEquals(3, WiimOutputController.resolveTrackIndexAfterMove(currentIndex = 1, fromIndex = 1, toIndex = 3))
+        assertEquals(0, WiimOutputController.resolveTrackIndexAfterMove(currentIndex = 2, fromIndex = 2, toIndex = 0))
+        // Item before moved past playing item -> playing shifts left
+        assertEquals(1, WiimOutputController.resolveTrackIndexAfterMove(currentIndex = 2, fromIndex = 0, toIndex = 2))
+        assertEquals(1, WiimOutputController.resolveTrackIndexAfterMove(currentIndex = 2, fromIndex = 0, toIndex = 4))
+        // Item after moved before/onto playing item -> playing shifts right
+        assertEquals(3, WiimOutputController.resolveTrackIndexAfterMove(currentIndex = 2, fromIndex = 4, toIndex = 2))
+        assertEquals(3, WiimOutputController.resolveTrackIndexAfterMove(currentIndex = 2, fromIndex = 4, toIndex = 0))
+        // Unrelated move leaves index unchanged
+        assertEquals(2, WiimOutputController.resolveTrackIndexAfterMove(currentIndex = 2, fromIndex = 0, toIndex = 1))
+        assertEquals(2, WiimOutputController.resolveTrackIndexAfterMove(currentIndex = 2, fromIndex = 3, toIndex = 4))
+    }
+
+    @Test
+    fun `resolveTrackIndexAfterRemove adjusts and clamps current index safely`() {
+        // Removed before playing -> shifts left
+        assertEquals(1, WiimOutputController.resolveTrackIndexAfterRemove(currentIndex = 2, removedIndex = 0, newSize = 3))
+        // Removed after playing -> stays same
+        assertEquals(1, WiimOutputController.resolveTrackIndexAfterRemove(currentIndex = 1, removedIndex = 3, newSize = 3))
+        // Removed playing item at end -> clamps to last remaining
+        assertEquals(1, WiimOutputController.resolveTrackIndexAfterRemove(currentIndex = 2, removedIndex = 2, newSize = 2))
+        // Removed last remaining item -> 0
+        assertEquals(0, WiimOutputController.resolveTrackIndexAfterRemove(currentIndex = 0, removedIndex = 0, newSize = 0))
+    }
 }

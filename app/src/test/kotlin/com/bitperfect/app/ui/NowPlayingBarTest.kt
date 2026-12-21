@@ -610,6 +610,7 @@ class NowPlayingBarTest {
         }
 
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("now_playing_sheet_background").assertIsDisplayed()
         assertTrue("Expected non-zero scaffold height", scaffoldBottomPx > 0f)
         assertEquals(scaffoldBottomPx, bodyBottomPx, 1f)
         assertEquals(64.dp.value, providedBottomInset.value, 0.5f)

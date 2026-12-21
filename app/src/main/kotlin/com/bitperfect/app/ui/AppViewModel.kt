@@ -466,14 +466,21 @@ open class AppViewModel(
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    @Suppress("USELESS_ELVIS")
+    private val safeExternalTrackFlow: kotlinx.coroutines.flow.Flow<TrackInfo?> =
+        outputRepository.currentExternalTrack ?: MutableStateFlow(null)
+
     val currentTrack: StateFlow<TrackInfo?> = combine(
         _playingTracks,
         currentMediaId,
         currentQueueIndex,
-        activeDevice
-    ) { tracks, mediaId, queueIdx, device ->
+        activeDevice,
+        safeExternalTrackFlow
+    ) { tracks, mediaId, queueIdx, device, externalTrack ->
         if (device is OutputDevice.Upnp) {
-            tracks.getOrNull(queueIdx) ?: mediaId?.let { id -> tracks.find { it.id.toString() == id } }
+            externalTrack
+                ?: tracks.getOrNull(queueIdx)
+                ?: mediaId?.let { id -> tracks.find { it.id.toString() == id } }
         } else {
             if (mediaId != null) tracks.find { it.id.toString() == mediaId } else null
         }
@@ -486,13 +493,20 @@ open class AppViewModel(
     val currentAlbumArtUri: StateFlow<android.net.Uri?> = combine(
         safeLocalArtUriFlow,
         currentTrack,
+        currentTrackTitle,
         activeDevice
-    ) { localArtUri, track, device ->
-        if (device is OutputDevice.Upnp && track != null && track.albumId != -1L) {
-            android.content.ContentUris.withAppendedId(
-                android.net.Uri.parse("content://media/external/audio/albumart"),
-                track.albumId
-            )
+    ) { localArtUri, track, displayedTitle, device ->
+        if (device is OutputDevice.Upnp) {
+            val matchesDisplayedTitle = displayedTitle.isNullOrBlank() ||
+                (track != null && track.title.trim().equals(displayedTitle.trim(), ignoreCase = true))
+            if (matchesDisplayedTitle && track != null && track.albumId != -1L) {
+                android.content.ContentUris.withAppendedId(
+                    android.net.Uri.parse("content://media/external/audio/albumart"),
+                    track.albumId
+                )
+            } else {
+                null
+            }
         } else {
             localArtUri ?: track?.takeIf { it.albumId != -1L }?.let {
                 android.content.ContentUris.withAppendedId(

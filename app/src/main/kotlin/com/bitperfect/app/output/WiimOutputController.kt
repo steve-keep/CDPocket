@@ -123,6 +123,22 @@ open class WiimOutputController(
         internal const val LINKPLAY_LOOP_MODE_SHUFFLE_NO_LOOP = 3
         internal const val LINKPLAY_LOOP_MODE_NORMAL = 4
 
+        internal fun resolveTrackIndexAfterMove(currentIndex: Int, fromIndex: Int, toIndex: Int): Int = when {
+            fromIndex == currentIndex -> toIndex
+            fromIndex < currentIndex && toIndex >= currentIndex -> currentIndex - 1
+            fromIndex > currentIndex && toIndex <= currentIndex -> currentIndex + 1
+            else -> currentIndex
+        }
+
+        internal fun resolveTrackIndexAfterRemove(currentIndex: Int, removedIndex: Int, newSize: Int): Int {
+            if (newSize <= 0) return 0
+            return when {
+                removedIndex < currentIndex -> (currentIndex - 1).coerceIn(0, newSize - 1)
+                removedIndex == currentIndex -> currentIndex.coerceIn(0, newSize - 1)
+                else -> currentIndex.coerceIn(0, newSize - 1)
+            }
+        }
+
         internal fun decodeHexString(hex: String?): String? {
             if (hex.isNullOrBlank()) return null
             val clean = hex.trim()
@@ -907,11 +923,23 @@ open class WiimOutputController(
     }
 
     override suspend fun reorderQueue(fromIndex: Int, toIndex: Int) {
+        val currentList = _tracks.value
+        if (fromIndex in currentList.indices && toIndex in currentList.indices && fromIndex != toIndex) {
+            _currentTrackIndex.value = resolveTrackIndexAfterMove(_currentTrackIndex.value, fromIndex, toIndex)
+        }
         httpServer?.moveTrack(fromIndex, toIndex)
         syncUpdatedPlaylist()
     }
 
     override suspend fun removeFromQueue(index: Int) {
+        val currentList = _tracks.value
+        if (index in currentList.indices) {
+            _currentTrackIndex.value = resolveTrackIndexAfterRemove(
+                currentIndex = _currentTrackIndex.value,
+                removedIndex = index,
+                newSize = currentList.size - 1
+            )
+        }
         httpServer?.removeTrack(index)
         syncUpdatedPlaylist()
     }
@@ -920,6 +948,9 @@ open class WiimOutputController(
         val srv = httpServer ?: return
         val updated = srv.getTracksSnapshot()
         _tracks.value = updated
+        if (updated.isNotEmpty() && _currentTrackIndex.value !in updated.indices) {
+            _currentTrackIndex.value = _currentTrackIndex.value.coerceIn(0, updated.lastIndex)
+        }
         if (srv.listeningPort > 0) {
             withContext(Dispatchers.IO) {
                 queueNextUriBestEffort(updated, _currentTrackIndex.value, srv.listeningPort)

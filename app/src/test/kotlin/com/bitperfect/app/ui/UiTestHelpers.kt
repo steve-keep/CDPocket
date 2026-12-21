@@ -84,6 +84,7 @@ fun fakeOutputRepository(context: Context, playerRepository: PlayerRepository): 
         every { currentTrackTitle } returns titleFlow
         every { currentTrackArtist } returns artistFlow
         every { currentAlbumTitle } returns albumFlow
+        every { currentExternalTrack } returns MutableStateFlow<TrackInfo?>(null)
         every { resolveDisplayName(any()) } answers {
             val dev = firstArg<OutputDevice>()
             speakerPrefsFlow.value[dev.id]?.customName ?: dev.displayName

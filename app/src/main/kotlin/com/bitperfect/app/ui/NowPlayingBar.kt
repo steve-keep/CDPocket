@@ -220,7 +220,7 @@ fun NowPlayingSheetContainer(
             .height(containerHeight)
             .testTag("now_playing_sheet_container")
     ) {
-        // Shared Blurred Album Art / Frosted Background
+        // Shared Blurred Album Art / Opaque Frosted Background
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -234,8 +234,10 @@ fun NowPlayingSheetContainer(
                         bottomStart = 0f,
                         bottomEnd = 0f
                     )
-                    alpha = 0.88f + 0.12f * (p * 4f).coerceIn(0f, 1f)
+                    alpha = 1f
                 }
+                .background(Color(0xFF141414))
+                .testTag("now_playing_sheet_background")
         ) {
             if (currentAlbumArtUri != null) {
                 AsyncImage(
@@ -253,7 +255,7 @@ fun NowPlayingSheetContainer(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.7f))
+                        .background(Color.Black.copy(alpha = 0.72f))
                 )
             } else {
                 Box(
